@@ -1,54 +1,109 @@
-Enumerate Installed Software via Registry
+# Registry and Autostart Persistence
 
-Get-ChildItem 'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall' | Select-Object PSChildName
+**ATT&CK:** T1547.001 Registry Run Keys / Startup Folder, T1547.004 Winlogon Helper DLL, T1546.012 Image File Execution Options Injection, T1546.003 WMI Event Subscription
 
-Lists all subkeys under the Uninstall path, corresponding to installed software.
+## Fastest full sweep: Autoruns
 
-Set-Location 'HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+Sysinternals Autoruns checks every autostart location, including the ones below:
 
-Changes location to the Uninstall registry path.
+```powershell
+# All locations, hashes, signature check, hide Microsoft-signed entries, CSV output
+.\autorunsc64.exe -accepteula -nobanner -a * -c -h -s -m > "E:\IR\$env:COMPUTERNAME`_autoruns.csv"
+```
 
-Get-ChildItem
+The rest of this page covers checking by hand when you can't run Autoruns.
 
-Lists all installed software entries under the current registry path.
+## HKCU is the account you're running as
 
-SOC Use Case:
+In an elevated or remote session, `HKCU:` is **your** hive, not the user's. To check the affected user, go through `HKEY_USERS` with their SID:
 
-Detects unauthorized or malicious applications.
+```powershell
+Get-ChildItem Registry::HKEY_USERS | Select-Object PSChildName      # loaded user hives (SIDs)
+Get-ItemProperty 'Registry::HKEY_USERS\<SID>\Software\Microsoft\Windows\CurrentVersion\Run'
+```
 
-Attackers often install persistence tools or malware that show up in the registry.
+The user must be logged on for the hive to be loaded. Otherwise load `C:\Users\<user>\NTUSER.DAT` with `reg load` (read-only analysis: work on a copy).
 
-View Auto-Start Programs
+## Run keys
 
-Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
-Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
-Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
-Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+```powershell
+$runKeys = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
+    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+)
+foreach ($key in $runKeys) {
+    $item = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+    if ($item) {
+        $item.PSObject.Properties |
+            Where-Object Name -notlike 'PS*' |
+            Select-Object @{n='Key'; e={ $key }}, Name, Value
+    }
+}
+```
 
-Lists programs configured to start automatically at system boot.
+## Other autostart locations
 
-Remove Suspicious Auto-Start Items
+```powershell
+# Winlogon: Userinit should be "C:\Windows\system32\userinit.exe," and Shell should be "explorer.exe"
+Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' | Select-Object Userinit, Shell
 
-Remove-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "Suspicious"
+# Image File Execution Options: a "Debugger" value hijacks the target executable
+Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options' |
+    Get-ItemProperty | Where-Object Debugger | Select-Object PSChildName, Debugger
 
-Removes a suspicious entry from the Run key.
+# AppInit_DLLs: should normally be empty
+Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows' | Select-Object AppInit_DLLs, LoadAppInit_DLLs
 
-Get-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Suspicious"
+# Startup folders
+Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
+Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
 
-Confirms the presence or removal of a specific entry.
+# WMI event subscriptions (fileless persistence). A filter + consumer + binding together = persistence.
+Get-CimInstance -Namespace root\subscription -ClassName __EventFilter
+Get-CimInstance -Namespace root\subscription -ClassName CommandLineEventConsumer
+Get-CimInstance -Namespace root\subscription -ClassName ActiveScriptEventConsumer
+Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding
+```
 
-Remove-Item $env:temp\suspicious.exe
+## Installed software
 
-Deletes a suspicious executable from the Temp directory.
+32-bit and 64-bit programs are listed under different keys, and per-user installs live in HKCU, so check all three:
 
-Get-ChildItem $env:temp\suspicious.exe
+```powershell
+$uninstallKeys = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+Get-ItemProperty -Path $uninstallKeys -ErrorAction SilentlyContinue |
+    Where-Object DisplayName |
+    Select-Object DisplayName, DisplayVersion, Publisher, InstallDate, InstallLocation |
+    Sort-Object InstallDate -Descending
+```
 
-Checks whether the file still exists.
+Watch for remote access tools that shouldn't be there (AnyDesk, ScreenConnect, Atera, TeamViewer, ngrok) and recent installs that line up with the incident window.
 
-SOC Use Case:
+## Contain (after collection)
 
-Identifying startup programs is critical for detecting persistence mechanisms.
+```powershell
+# 1. Back up the key, then record the value
+reg export "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" "E:\IR\run_backup.reg" /y
+Get-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name '<ValueName>'
 
-Malware frequently uses Run keys to automatically execute on reboot.
+# 2. Remove the value
+Remove-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name '<ValueName>'
 
-Analysts can remove malicious startup entries and associated files to remediate threats.
+# 3. Confirm it's gone (no output = removed)
+Get-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name '<ValueName>' -ErrorAction SilentlyContinue
+
+# 4. Remove the payload it pointed to, after hashing and preserving it
+Get-FileHash -Path '<C:\path\to\payload.exe>' -Algorithm SHA256
+Remove-Item -Path '<C:\path\to\payload.exe>'
+Test-Path   -Path '<C:\path\to\payload.exe>'      # should be False
+```
+
+A Run entry is a **value** inside the `Run` key, not a subkey, so always address it with `-Path <key> -Name <value>`.

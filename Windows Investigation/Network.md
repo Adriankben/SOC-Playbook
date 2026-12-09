@@ -1,36 +1,65 @@
-List All TCP Connections
+# Network
 
-Get-NetTCPConnection
+**ATT&CK:** T1071 Application Layer Protocol (C2), T1021 Remote Services (lateral movement), T1571 Non-Standard Port
 
-SOC Use Case: Provides a full list of all TCP connections on the host. Useful for detecting suspicious remote connections or lateral movement.
+## Connections with owning process
 
-List Listening TCP Ports
+```powershell
+# All TCP connections with process name. PID 0/4 and exited processes return no name instead of an error.
+Get-NetTCPConnection |
+    Select-Object LocalAddress, LocalPort, RemoteAddress, RemotePort, State, OwningProcess, CreationTime,
+        @{n='Process'; e={ (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName }} |
+    Sort-Object CreationTime |
+    Format-Table -AutoSize
 
-Get-NetTCPConnection -State Listen | Select-Object -Property LocalAddress, LocalPort, OwningProcess
+# Established outbound connections to non-private addresses only
+Get-NetTCPConnection -State Established |
+    Where-Object { $_.RemoteAddress -notmatch '^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|127\.|::1$|fe80:)' } |
+    Select-Object RemoteAddress, RemotePort, OwningProcess, CreationTime
 
-SOC Use Case: Shows all ports currently listening for inbound connections. Attackers may set up backdoors or unauthorized services that bind to unusual ports.
+# Listening TCP ports
+Get-NetTCPConnection -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess
 
-Check Connections to a Specific Remote Address
+# UDP endpoints (often forgotten; DNS tunnels and some RATs use UDP)
+Get-NetUDPEndpoint | Select-Object LocalAddress, LocalPort, OwningProcess, CreationTime
+```
 
-Get-NetTCPConnection -RemoteAddress 13.13.13.1 | Select-Object CreationTime, LocalAddress, LocalPort, RemoteAddress, RemotePort, OwningProcess, State
+## Pivot
 
-SOC Use Case: Focuses on connections to a specific IP of interest (e.g., known malicious IP, C2 server). Helps identify when the connection started and what process owns it.
+```powershell
+# Connections to a specific IP of interest
+Get-NetTCPConnection -RemoteAddress <IP> |
+    Select-Object CreationTime, LocalAddress, LocalPort, RemoteAddress, RemotePort, OwningProcess, State
 
-Identify Process Behind a TCP Connection
+# Which process is listening on a port
+Get-NetTCPConnection -State Listen -LocalPort <Port> | Select-Object OwningProcess
 
-Once you have the process ID (OwningProcess), you can look up the process name:
+# Which ports a process is listening on
+Get-NetTCPConnection -State Listen -OwningProcess <PID> | Select-Object LocalAddress, LocalPort
 
-Get-Process -Id <processID>
+# Process details for a PID
+Get-CimInstance Win32_Process -Filter "ProcessId = <PID>" | Select-Object Name, ExecutablePath, CommandLine
+```
 
-SOC Use Case: Maps network connections to the actual process. Critical for confirming whether the connection is tied to a legitimate service or a suspicious/malicious process.
+## Other network state worth capturing
 
-Combine TCP Connection Data with Process Names
+```powershell
+Get-DnsClientCache | Select-Object Entry, Data, TimeToLive      # recent lookups, including C2 domains
+Get-Content "$env:SystemRoot\System32\drivers\etc\hosts"        # hosts-file tampering
+Get-NetNeighbor -State Reachable                                # ARP cache
+Get-SmbSession                                                  # who is connected to this host's shares
+Get-SmbConnection                                               # shares this host is connected to
+Get-NetFirewallRule -Enabled True -Direction Inbound |
+    Where-Object { -not $_.DisplayGroup } |
+    Select-Object DisplayName, Action, Profile                  # custom inbound rules an attacker may have added
+netsh winhttp show proxy                                        # system proxy redirection
+```
 
-Get-NetTCPConnection | Select-Object LocalAddress, LocalPort, RemoteAddress, RemotePort, State, @{Name='Process'; Expression={(Get-Process -Id $_.OwningProcess).ProcessName}} | Format-Table
+Legacy alternative (admin): `netstat -anob` shows connections with the executable name.
 
-SOC Use Case: Displays all TCP connections alongside the owning process name. Provides quick correlation between network activity and the process responsible, helping detect malware or unauthorized tools making outbound connections.
+## What looks wrong
 
-
-Get-NetTCPConnection -State Listen | Where-Object -Property LocalPort -EQ portnumber | Select-Object -Property OwningProcess
-
-Get-NetTCPConnection -State Listen | Where-Object -Property OwningProcess -EQ portnumber | Select-Object LocalPort
+- Long-lived connections or regular check-ins to rare external IPs (beaconing)
+- `powershell`, `rundll32`, `mshta`, `regsvr32`, Office apps or `notepad` with external connections
+- Listeners on high or unusual ports that weren't in the [baseline](Baseline.md)
+- Inbound RDP (3389), SMB (445) or WinRM (5985/5986) from other workstations: possible lateral movement

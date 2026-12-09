@@ -1,81 +1,74 @@
-Process Enumeration with Get-Process
+# Processes
 
-Get-Process
+**ATT&CK:** T1055 Process Injection, T1036 Masquerading, T1059 Command and Scripting Interpreter, T1218 System Binary Proxy Execution (LOLBins)
 
-Retrieves brief information about all running processes.
+Use `Get-CimInstance Win32_Process` as the main source. Unlike `Get-Process` it gives you the **command line**, **parent PID** and **creation time**, which is what you actually need to investigate.
 
-Get-Process | Select-Object -Property Path, Name, Id
+## Enumerate
 
-Shows the executable path, process name, and process ID for all processes.
+```powershell
+# Full picture: PID, parent, name, path, command line, start time
+Get-CimInstance -ClassName Win32_Process |
+    Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine, CreationDate |
+    Sort-Object CreationDate
 
-Get-Process | Select-Object -Property Path, Name, Id | Where-Object -Property Name -eq explorer
+# Owner of each process (requires admin)
+Get-Process -IncludeUserName | Select-Object Id, ProcessName, UserName, Path
 
-Filters to show only processes with the name explorer.
+# One process in detail
+Get-Process -Name lsass | Select-Object *
+```
 
-Get-Process | Select-Object -Property Path, Name, Id | Where-Object -Property Path -Like "temp"
+Wildcards: `*` matches zero or more characters. `Get-Process lsass*` matches `lsass` and anything starting with it. `-Like` needs the wildcards written out; `-Like "temp"` only matches a value that is exactly `temp`.
 
-Filters processes whose executable path contains the word temp.
+## Hunt
 
-Wildcard (*) Explanation:
+```powershell
+# Running from user-writable locations
+Get-CimInstance Win32_Process |
+    Where-Object { $_.ExecutablePath -match '\\(Temp|AppData|Downloads|Users\\Public|ProgramData)\\' } |
+    Select-Object ProcessId, Name, ExecutablePath, CommandLine
 
-* matches zero or more characters.
+# Unsigned or badly signed executables among running processes
+Get-CimInstance Win32_Process |
+    Where-Object ExecutablePath |
+    Select-Object -ExpandProperty ExecutablePath -Unique |
+    ForEach-Object { Get-AuthenticodeSignature -FilePath $_ } |
+    Where-Object Status -ne 'Valid' |
+    Select-Object Status, Path
 
-Example:
+# Children of a given parent
+Get-CimInstance Win32_Process -Filter "ParentProcessId = <PID>" |
+    Select-Object ProcessId, Name, CommandLine
 
-Get-Process 'lsass*' matches lsass or lsass-helper.
+# Parent of a given process, and its full command line
+$p = Get-CimInstance Win32_Process -Filter "ProcessId = <PID>"
+$p | Select-Object ParentProcessId, CommandLine
+Get-CimInstance Win32_Process -Filter "ProcessId = $($p.ParentProcessId)" | Select-Object Name, CommandLine
+```
 
-Where-Object Path -Like "*temp*" matches any path containing temp anywhere.
+`-Filter` runs the query on the WMI side and is much faster than piping everything to `Where-Object`.
 
-Get-Process 'lsass'*
+## What looks wrong
 
-Retrieves brief information about a named process using a wildcard.
+| Normal | Suspicious |
+|---|---|
+| `lsass.exe` parent is `wininit.exe`, one instance, in `System32` | Two `lsass` processes, `lsass` outside `System32`, any child process of `lsass` |
+| `svchost.exe` parent is `services.exe` | `svchost.exe` with any other parent or outside `System32` |
+| Office spawns nothing interesting | `winword`/`excel`/`outlook` → `powershell`, `cmd`, `wscript`, `mshta`, `rundll32`, `regsvr32` |
+| Signed binaries in `Program Files` | Look-alike names: `scvhost.exe`, `lsasss.exe`, `explorer.exe` in `Temp` |
+| | `powershell -enc`, `-w hidden`, `IEX`, `DownloadString`, `FromBase64String` in the command line |
+| | LOLBins with network/URL arguments: `certutil -urlcache`, `bitsadmin /transfer`, `mshta http…`, `regsvr32 /i:http…` |
 
-**Get-Process 'lsass' | Select-Object ***
+## Contain (after collection)
 
-Provides detailed information about the lsass process.
+Hash and copy the binary, and save the process list and command lines (see [Evidence Collection](Evidence%20Collection.md)), **then**:
 
-**Get-Process 'lsass' | Select-Object -First 1 ***
+```powershell
+Stop-Process -Id <PID> -Force
 
-Limits the output to the first matching object.
+# Kill a process and all of its children
+taskkill /PID <PID> /T /F
+```
 
-Get-Process -ComputerName <HOSTNAME>
-
-Queries processes running on a remote system.
-
-SOC Use Case:
-
-Detects suspicious or unexpected processes.
-
-Attackers may inject into or mimic critical processes (like lsass) to dump credentials or maintain persistence.
-
-Monitoring processes across remote hosts helps detect lateral movement.
-
-Process Enumeration with Get-CimInstance
-
-Get-CimInstance -Class Win32_Process | Select-Object ProcessId, ProcessName, CommandLine
-
-Retrieves process IDs, names, and command lines.
-
-Get-CimInstance -Class Win32_Process | Where-Object -Property ParentProcessId -EQ 644
-
-Filters processes by their parent process ID.
-
-Get-CimInstance -Class Win32_Process | Where-Object -Property ParentProcessId -EQ 644 | Stop-Process
-
-Stops all processes spawned by a specific parent process.
-
-Get-CimInstance -Class Win32_Process | Where-Object -Property ProcessId -EQ 1740 | Select-Object -Property ParentProcessId
-
-Retrieves the parent process ID of a specific process.
-
-Get-CimInstance -Class Win32_Process | Where-Object -Property ProcessId -EQ 1740 | Select-Object -ExpandProperty CommandLine
-
-Retrieves the full command line used to launch a specific process.
-
-SOC Use Case:
-
-Provides visibility into how processes were executed via command line.
-
-Detects abuse of legitimate binaries (LOLBins) with malicious arguments.
-
-Parent process analysis helps detect anomalies, such as PowerShell spawned from Word or unusual child processes under lsass.
+In SentinelOne, prefer *Kill* / *Quarantine* on the threat: it acts on the whole storyline and keeps a record.

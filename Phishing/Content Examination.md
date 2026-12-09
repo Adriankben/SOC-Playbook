@@ -1,78 +1,65 @@
-CyberChef (https://gchq.github.io/CyberChef/) – Decode, parse, and analyze encoded text, URLs, and payloads.
+# Content Examination (URLs and Attachments)
 
-PhishTank (https://www.phishtank.com/) – Check URLs against a community-driven phishing database.
+**ATT&CK:** T1566.001 Spearphishing Attachment, T1566.002 Spearphishing Link, T1204 User Execution
 
-URL2Ping (https://url2ping.com/) – Test if a URL or IP is active without visiting it directly.
+## Step 1: Extract indicators safely
 
-URLScan.io (https://urlscan.io/) – Sandbox URLs to analyze website behavior and infrastructure.
+- Pull URLs, attachment names and hashes from the original `.eml` (Email IOC Extractor, or view source). Don't click links and don't open attachments on your workstation.
+- Defang before pasting into tickets or chat: `hxxps://login-micros0ft[.]com/…`.
+- Decode wrapped links (Barracuda link protection, Microsoft Safe Links) to get the real destination. CyberChef's *URL Decode* helps.
+- **QR codes** in images or PDFs: decode them without a phone (CyberChef *Parse QR Code*, or `zbarimg image.png`).
 
-VirusTotal (https://www.virustotal.com/) – Check files, URLs, and hashes against multiple antivirus engines.
+## Step 2: Reputation (passive, nothing uploaded)
 
-Hybrid Analysis / HybridScan (https://www.hybrid-analysis.com/) – Analyze files or URLs in a sandbox environment.
+| Tool | Use |
+|---|---|
+| VirusTotal (https://www.virustotal.com/) | URL, domain and **hash** lookups |
+| URLhaus (https://urlhaus.abuse.ch/) | Known malware distribution URLs |
+| PhishTank (https://www.phishtank.com/) | Community-reported phishing URLs |
+| URLVoid (https://www.urlvoid.com/) | Domain reputation across blocklists |
+| URL2Ping (https://url2ping.com/) | Check whether a URL or IP is live without visiting it |
+| SentinelOne Deep Visibility | Has any endpoint already contacted this domain or run this hash? |
 
-URLVoid (https://www.urlvoid.com/) – Check domain reputation and blacklist status.
+Look up the attachment's SHA-256 rather than uploading the file. File hashing commands:
 
-WannaBrowser – Safe browsing of suspicious URLs in a sandboxed environment.
+| Platform | Command |
+|---|---|
+| PowerShell | `Get-FileHash -Path '<file>' -Algorithm SHA256` |
+| CMD | `certutil -hashfile "<file>" SHA256` |
+| Linux / macOS | `sha256sum <file>` |
+| OpenSSL | `openssl dgst -sha256 <file>` |
 
-URLHaus (https://urlhaus.abuse.ch/) – Track malware URLs and related infrastructure.
+Replace `SHA256` with `MD5` or `SHA1` when a source only accepts those. SHA-256 is preferred because MD5 and SHA-1 have practical collisions.
 
-Joe Sandbox Cloud (https://www.joesandbox.com/) – Advanced sandbox analysis of files, URLs, and email attachments.
+## Step 3: Detonate (only if needed)
 
-Any.Run (https://any.run/) – Interactive malware sandbox for files and URLs.
+| Tool | Notes |
+|---|---|
+| URLScan.io (https://urlscan.io/) | Set visibility to **Unlisted** or **Private**. Public scans can be searched by anyone, including the attacker, and phishing URLs often carry the victim's email address or a session token. |
+| Any.Run (https://any.run/) | Interactive. Free-tier tasks are public. |
+| Hybrid Analysis (https://www.hybrid-analysis.com/) | Submissions are shared publicly. |
+| Joe Sandbox Cloud (https://www.joesandbox.com/) | Detailed reports; free tier is public. |
+| WannaBrowser (https://www.wannabrowser.net/) | Fetch a URL with a chosen user agent and see the raw response without rendering it |
+| CyberChef (https://gchq.github.io/CyberChef/) | Decode obfuscated HTML, JavaScript, Base64 |
 
-Hash Commands – Verify file integrity and search threat intelligence using hashes (MD5, SHA1, SHA256). SHA256 is preferred for malware analysis due to lower collision risk.
+Don't upload attachments that may contain company data, or that look targeted at your organization, to public sandboxes without approval.
 
+## Current delivery tricks to recognize
 
-Powershell
-# MD5
-Get-FileHash -Path "C:\path\to\file" -Algorithm MD5
+- **HTML attachments** that build the payload in the browser (HTML smuggling): look for `atob(`, `Blob`, `msSaveOrOpenBlob`, `URL.createObjectURL`, or a large Base64 string
+- **SVG attachments** containing JavaScript or a redirect
+- **Container files** (ISO, IMG, VHD, password-protected ZIP/7z with the password in the email body) holding LNK, JS, VBS or EXE files
+- **OneNote (`.one`)** files with an embedded script behind a fake "click to view" button
+- **QR codes** (quishing) that move the click to an unmanaged phone
+- **Legitimate services** hosting the payload: SharePoint/OneDrive, Google Docs, Dropbox, DocuSign, Canva
 
-# SHA1
-Get-FileHash -Path "C:\path\to\file" -Algorithm SHA1
+For attachment internals see [Attachment Analysis](Attachment%20Analysis.md).
 
-# SHA256
-Get-FileHash -Path "C:\path\to\file" -Algorithm SHA256
+## Step 4: Respond, report and document
 
-CertUtil
-# MD5
-certutil -hashfile C:\path\to\file MD5
-
-# SHA1
-certutil -hashfile C:\path\to\file SHA1
-
-# SHA256
-certutil -hashfile C:\path\to\file SHA256
-
-
-bash cli 
-# MD5
-md5sum /path/to/file
-
-# SHA1
-sha1sum /path/to/file
-
-# SHA256
-sha256sum /path/to/file
-
-OpenSSL
-# MD5
-openssl dgst -md5 /path/to/file
-
-# SHA1
-openssl dgst -sha1 /path/to/file
-
-# SHA256
-openssl dgst -sha256 /path/to/file
-
-
-
-
-Step 4 – Reporting and Documentation
-
-Document all URLs, files, and hashes investigated.
-
-Note results of reputation checks, sandbox behaviors, and threat intelligence lookups.
-
-Provide screenshots or evidence of any malicious indicators.
-
-Include mitigation recommendations or next steps (block URLs, quarantine attachments, notify SOC).
+1. **Scope:** find every recipient (Barracuda message log, M365 message trace / Threat Explorer) and who clicked (proxy, DNS or EDR logs; Barracuda link-protection click logs).
+2. **Purge** the message from all mailboxes: Barracuda Incident Response, or Microsoft Purview (`New-ComplianceSearch` + `New-ComplianceSearchAction -Purge`; see [Business Email Compromise](../Incident%20Playbooks/Business%20Email%20Compromise.md)).
+3. **Block** the sender, domain, URLs and hashes in Barracuda, the web filter/DNS and SentinelOne.
+4. **If credentials were entered:** reset the password, reset MFA factors and clear sessions in Okta, then check for mailbox rules and new MFA devices. Follow [Okta Account Compromise](../Incident%20Playbooks/Okta%20Account%20Compromise.md).
+5. **If an attachment ran:** isolate the host in SentinelOne and follow [Windows Investigation](../Windows%20Investigation/README.md).
+6. **Document:** every URL, file and hash investigated (defanged); reputation and sandbox results; screenshots of the lure and landing page; recipients and clickers; actions taken; recommended follow-up such as user notification or awareness training.
